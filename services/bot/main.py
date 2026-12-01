@@ -349,9 +349,22 @@ def fetch_latest_ai_news(limit: int = 24):
 async def ask_gemini(prompt: str, guild: discord.Guild = None) -> str:
     if not os.getenv("GEMINI_API_KEY"):
         return "Gemini APIキーが設定されていません。"
-    context = get_knowledge_context()
-    server_struct = get_server_structure_context(guild)
-    discord_hits = search_discord_history(prompt)
+    # DB障害(Neon無料枠の月末クォータ超過など)でも必ず返信できるよう、
+    # コンテキスト収集は失敗しても空のまま続行する（ここで例外を出すと無返信になる）。
+    try:
+        context = get_knowledge_context()
+    except Exception as e:
+        print(f"Knowledge context failed (DB?): {e}")
+        context = ""
+    try:
+        server_struct = get_server_structure_context(guild)
+    except Exception as e:
+        print(f"Server structure failed: {e}")
+        server_struct = ""
+    try:
+        discord_hits = search_discord_history(prompt)
+    except Exception:
+        discord_hits = []
 
     full_context = f"{context}\n\n{server_struct}".strip()
     if discord_hits:
@@ -773,9 +786,11 @@ class MyClient(discord.Client):
         self._reminded_events_ok = False
 
     def get_setting(self, key):
-        """settingsをメモリキャッシュ経由で読む（5分TTL、DB直クエリを1分ループから無くす）。"""
+        """settingsをメモリキャッシュ経由で読む（30分TTL、DB直クエリを1分ループから無くす）。
+        Neon無料枠は常時接続だと月末にクォータ超過で全クエリが失敗するため、
+        キャッシュTTLを長めにしてDBを眠らせ、compute時間を節約する。"""
         now = time.time()
-        if (not self._settings_cache_ok) or (now - self._settings_cache_at > 300):
+        if (not self._settings_cache_ok) or (now - self._settings_cache_at > 1800):
             try:
                 conn = db_connect()
                 c = conn.cursor()
@@ -795,6 +810,10 @@ class MyClient(discord.Client):
 
     def mark_schedules_dirty(self):
         self._schedules_dirty = True
+
+    def invalidate_settings_cache(self):
+        """設定変更コマンド用: 次の読み込みでDBから取り直す。"""
+        self._settings_cache_ok = False
 
     def refresh_schedules(self):
         try:
@@ -864,6 +883,10 @@ class MyClient(discord.Client):
             done, remaining = await asyncio.to_thread(embed_backfill_once, 150)
             if done or remaining:
                 print(f"Embed backfill: +{done}, remaining {remaining}")
+            if remaining == 0:
+                # 全部埋め終わったらループ停止（毎時のDB接続自体を止めてNeon無料枠を節約）
+                self.embed_backfill_loop.stop()
+                print("Embed backfill complete. Loop stopped.")
         except Exception as e:
             print(f"Embed backfill error: {e}")
 
@@ -886,8 +909,8 @@ class MyClient(discord.Client):
     async def schedule_loop(self):
         jst = datetime.timezone(datetime.timedelta(hours=9))
         now_str = datetime.datetime.now(jst).strftime("%Y-%m-%d %H:%M")
-        # 予約一覧はメモリキャッシュで管理（Azure/Neon接続を毎分打たない）。更新は発報時と5分毎・登録変更時のみ。
-        if self._schedules_dirty or time.time() - self._schedules_cache_at > 300:
+        # 予約一覧はメモリキャッシュで管理（Neon接続を毎分打たない）。更新は発報時と30分毎・登録変更時のみ。
+        if self._schedules_dirty or time.time() - self._schedules_cache_at > 1800:
             self.refresh_schedules()
         if self._schedules_dirty:
             return
@@ -1954,6 +1977,9 @@ async def on_message(message: discord.Message):
         async with message.channel.typing():
             prompt = message.content.replace(f'<@{client.user.id}>', '').replace(f'<@!{client.user.id}>', '').strip()
             answer = await ask_gemini(prompt, guild=message.guild)
+            # Discordの1メッセージ上限2000文字を超えると送信自体が失敗して無返信になるため、安全に切る
+            if len(answer) > 1950:
+                answer = answer[:1950] + "\n…（長いため省略）"
             await message.reply(answer, silent=True)
 
     # スレッドやダイレクトメッセージなど、通常のテキストチャンネル以外はスキップ
@@ -2289,7 +2315,8 @@ async def setup_event_reminder(
         
     conn.commit()
     conn.close()
-    
+    client.invalidate_settings_cache()
+
     if not updated:
         await interaction.followup.send("パラメータが指定されていません。設定は変更されていません。", ephemeral=True, silent=True)
     else:
@@ -2321,7 +2348,10 @@ async def cancel_event_reminder(interaction: discord.Interaction, action: app_co
         c.execute("DELETE FROM settings WHERE key IN ('event_reminder_channel_id', 'event_reminder_role_id', 'event_reminder_template', 'event_reminder_enabled', 'event_reminder_minutes_before')")
         conn.commit()
         conn.close()
+        client.invalidate_settings_cache()
         await interaction.followup.send("🔄 **イベントリマインダーの設定（通知先・ロール・テンプレート・タイマー）を初期状態にリセットしました。**", ephemeral=True, silent=True)
+
+    client.invalidate_settings_cache()
 
 @client.tree.command(name="schedules", description="【運営用】予約メッセージおよびイベントリマインダー設定の確認・編集を行います")
 @app_commands.default_permissions(administrator=True)
@@ -2419,6 +2449,10 @@ class _HealthHandler(SimpleHTTPRequestHandler):
             if self.path.startswith("/debug/messages"):
                 self._serve_debug_messages()
                 return
+            if self.path.startswith("/debug/whoami"):
+                body = f"bot_id={getattr(client.user, 'id', '?')} name={getattr(client.user, 'name', '?')}".encode("utf-8", "replace")
+                self._reply(200, body)
+                return
             self._reply(404, b"not found")
         except Exception as e:
             self._reply(500, f"health handler error: {e}".encode("utf-8", "replace"))
@@ -2435,7 +2469,7 @@ class _HealthHandler(SimpleHTTPRequestHandler):
             lines = []
             for g in client.guilds:
                 for ch in g.text_channels:
-                    if match and match not in ch.name.lower():
+                    if match and match not in ch.name.lower() and match not in str(ch.id):
                         continue
                     try:
                         msgs = [m async for m in ch.history(limit=limit)]
@@ -2447,7 +2481,7 @@ class _HealthHandler(SimpleHTTPRequestHandler):
                     lines.append(f"== {g.name} >> #{ch.name} (id={ch.id})")
                     for m in reversed(msgs):
                         content = (m.content or "")[:110].replace("\n", " / ")
-                        tag = "[BOT]" if m.author.bot else (getattr(m.author, "display_name", None) or m.author.name)
+                        tag = f"[BOT:{m.author.id}]" if m.author.bot else (getattr(m.author, "display_name", None) or m.author.name)
                         ext = ""
                         for e2 in m.embeds:
                             ext += " |EMB:" + (e2.title or "")[:40]
