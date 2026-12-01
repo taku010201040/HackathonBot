@@ -63,7 +63,9 @@ class _Connection:
 def db_connect():
     if USE_POSTGRES:
         import psycopg2
-        return _Connection(psycopg2.connect(DATABASE_URL))
+        # connect_timeout: Neonがスリープ/不調のとき無限待機し、イベントループごと
+        # 凍結するのを防ぐ（2026/12/1のDM無返信・約30分のgateway停止の原因）。
+        return _Connection(psycopg2.connect(DATABASE_URL, connect_timeout=10))
     return _Connection(sqlite3.connect(DB_PATH))
 def init_db():
     conn = db_connect()
@@ -95,7 +97,13 @@ def get_knowledge_context():
 def embed_query(text: str):
     """質問文を意味ベクトルに変換する。失敗時はNone。"""
     try:
-        r = genai.embed_content(model="models/gemini-embedding-001", content=text[:1500], task_type="retrieval_query")
+        # request_options timeout: APIが無応答のときに無限に待たない
+        r = genai.embed_content(
+            model="models/gemini-embedding-001",
+            content=text[:1500],
+            task_type="retrieval_query",
+            request_options={"timeout": 10},
+        )
         return "[" + ",".join(str(float(x)) for x in r["embedding"]) + "]"
     except Exception:
         return None
@@ -142,6 +150,13 @@ def log_discord_message(message) -> None:
     except Exception as e:
         print(f"Embed log failed: {e}")
     conn.close()
+
+async def _log_message_background(message) -> None:
+    """DB保存+埋め込みをワーカースレッドで行う（イベントループを塞がない）。"""
+    try:
+        await asyncio.to_thread(log_discord_message, message)
+    except Exception as e:
+        print(f"History log failed: {type(e).__name__}: {e}")
 
 def run_recovery_merge(old_url: str):
     """旧NeonDBが読めるようになったら設定・予約・投稿・意味ベクトルを新DBへ統合する。戻り値=(完了bool, 要約str)。"""
@@ -240,7 +255,12 @@ def embed_backfill_once(max_rows: int = 150):
         vec = None
         for attempt in range(3):
             try:
-                r = genai.embed_content(model="models/gemini-embedding-001", content=text, task_type="retrieval_document")
+                r = genai.embed_content(
+                    model="models/gemini-embedding-001",
+                    content=text,
+                    task_type="retrieval_document",
+                    request_options={"timeout": 15},
+                )
                 vec = "[" + ",".join(str(float(x)) for x in r["embedding"]) + "]"
                 break
             except Exception as e:
@@ -309,7 +329,8 @@ def generate_with_fallback(prompt, system_instruction=None):
                 model = genai.GenerativeModel(name, system_instruction=system_instruction, generation_config=generation_config)
             else:
                 model = genai.GenerativeModel(name, generation_config=generation_config)
-            response = model.generate_content(prompt)
+            # timeout: 生成が無応答のままワーカースレッドを占有し続けるのを防ぐ
+            response = model.generate_content(prompt, request_options={"timeout": 90})
             return response.text
         except Exception as e:
             last_err = e
@@ -349,12 +370,13 @@ def fetch_latest_ai_news(limit: int = 24):
 async def ask_gemini(prompt: str, guild: discord.Guild = None) -> str:
     if not os.getenv("GEMINI_API_KEY"):
         return "Gemini APIキーが設定されていません。"
-    # DB障害(Neon無料枠の月末クォータ超過など)でも必ず返信できるよう、
-    # コンテキスト収集は失敗しても空のまま続行する（ここで例外を出すと無返信になる）。
+    # DB/埋め込みは同期I/O。イベントループ上で直接呼ぶとNeonやGeminiの応答待ちで
+    # heartbeat含む全処理が止まるため、ワーカースレッドに逃がし、待ち時間にも上限を設ける。
+    # 失敗・タイムアウト時は空コンテキストで続行し、必ず返信する。
     try:
-        context = get_knowledge_context()
+        context = await asyncio.wait_for(asyncio.to_thread(get_knowledge_context), timeout=8)
     except Exception as e:
-        print(f"Knowledge context failed (DB?): {e}")
+        print(f"Knowledge context failed: {type(e).__name__}: {e}")
         context = ""
     try:
         server_struct = get_server_structure_context(guild)
@@ -362,8 +384,9 @@ async def ask_gemini(prompt: str, guild: discord.Guild = None) -> str:
         print(f"Server structure failed: {e}")
         server_struct = ""
     try:
-        discord_hits = search_discord_history(prompt)
-    except Exception:
+        discord_hits = await asyncio.wait_for(asyncio.to_thread(search_discord_history, prompt), timeout=12)
+    except Exception as e:
+        print(f"Discord history search skipped: {type(e).__name__}")
         discord_hits = []
 
     full_context = f"{context}\n\n{server_struct}".strip()
@@ -784,6 +807,12 @@ class MyClient(discord.Client):
         self._schedules_dirty = True
         self._reminded_events = set()
         self._reminded_events_ok = False
+        # AIニュースの多重投稿・再試行制御
+        self._ai_news_posted_date = ""
+        self._ai_news_running = False
+        self._ai_news_last_attempt = 0.0
+        self._ai_news_attempts_date = ""
+        self._ai_news_attempts = 0
 
     def get_setting(self, key):
         """settingsをメモリキャッシュ経由で読む（30分TTL、DB直クエリを1分ループから無くす）。
@@ -1051,23 +1080,45 @@ class MyClient(discord.Client):
 
     @tasks.loop(minutes=1)
     async def ai_news_loop(self):
+        """毎分呼ばれ、8時以降にその日のニュースを1回だけ投稿する。
+        tasks.loopは例外1回で永久に停止するため、ここで全例外を受け止める。"""
+        try:
+            await self._ai_news_once()
+        except Exception as e:
+            print(f"AI news loop error: {type(e).__name__}: {e}")
+        finally:
+            self._ai_news_running = False
+
+    async def _ai_news_once(self):
         # 配信ON/OFFスイッチ: 環境変数 AI_NEWS_ENABLED=0 で毎朝のニュース配信を停止できる
         # （Render側のenv変更だけで切替可能。デフォルトは配信ON）
         if os.getenv("AI_NEWS_ENABLED", "1").strip() != "1":
             return
         jst = datetime.timezone(datetime.timedelta(hours=9))
         now_jst = datetime.datetime.now(jst)
-        if now_jst.hour == 8 and now_jst.minute == 0:
+        # 旧: 「8時00分の1分間だけ」判定 → ループ位相のズレや再起動で配信日を逃した。
+        # 新: 8時以降なら未投稿の日にいつでも投稿する（catch-upできて再起動にも強い）。
+        if now_jst.hour >= 8:
             today_str = now_jst.strftime("%Y-%m-%d")
-            if self.get_setting("ai_news_last_posted_date") == today_str:
+            if self._ai_news_posted_date == today_str:
                 return
-            conn = db_connect()
-            c = conn.cursor()
-            c.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_news_last_posted_date', ?)", (today_str,))
-            conn.commit()
-            conn.close()
-            self._settings_cache["ai_news_last_posted_date"] = today_str
-            
+            if self.get_setting("ai_news_last_posted_date") == today_str:
+                self._ai_news_posted_date = today_str
+                return
+            if self._ai_news_running:
+                return
+            # 失敗時の連打を防ぐ（30分間隔・1日4回まで）
+            if self._ai_news_attempts_date != today_str:
+                self._ai_news_attempts_date = today_str
+                self._ai_news_attempts = 0
+            if self._ai_news_attempts >= 4:
+                return
+            if time.time() - self._ai_news_last_attempt < 1800:
+                return
+            self._ai_news_attempts += 1
+            self._ai_news_last_attempt = time.time()
+            self._ai_news_running = True
+
             if not os.getenv("GEMINI_API_KEY"):
                 return
 
@@ -1097,7 +1148,22 @@ class MyClient(discord.Client):
             try:
                 # 生成をワーカースレッドで実行（8時のループ凍結→セッション無効化を防止）
                 news_content = await asyncio.to_thread(generate_with_fallback, news_prompt)
-                
+                if not news_content or len(news_content.strip()) < 20:
+                    raise RuntimeError("AI news generation returned empty/short text")
+
+                # 生成できたら「今日は配信済み」を先に記録する。
+                # 送信だけ失敗した場合に毎分再生成してGeminiの無料枠を無駄に消費するのを防ぐ。
+                self._ai_news_posted_date = today_str
+                self._settings_cache["ai_news_last_posted_date"] = today_str
+                try:
+                    conn = db_connect()
+                    c = conn.cursor()
+                    c.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('ai_news_last_posted_date', ?)", (today_str,))
+                    conn.commit()
+                    conn.close()
+                except Exception as e:
+                    print(f"AI news date save failed: {type(e).__name__}: {e}")
+
                 target_gids = get_guild_ids()
                 guilds = [self.get_guild(gid) for gid in target_gids if self.get_guild(gid)] if target_gids else self.guilds
                 
@@ -1967,20 +2033,30 @@ async def on_message(message: discord.Message):
 
     if message.author.bot:
         return
-    try:
-        log_discord_message(message)
-    except Exception as e:
-        print(f"History log failed: {e}")
+    # DB保存+埋め込みは重いのでバックグラウンドへ（返信を遅らせない）
+    asyncio.create_task(_log_message_background(message))
     # AI技術サポート/チャット (DMまたはメンションされた場合)
     is_dm = isinstance(message.channel, discord.DMChannel)
     if is_dm or client.user.mentioned_in(message):
-        async with message.channel.typing():
-            prompt = message.content.replace(f'<@{client.user.id}>', '').replace(f'<@!{client.user.id}>', '').strip()
-            answer = await ask_gemini(prompt, guild=message.guild)
-            # Discordの1メッセージ上限2000文字を超えると送信自体が失敗して無返信になるため、安全に切る
-            if len(answer) > 1950:
-                answer = answer[:1950] + "\n…（長いため省略）"
+        prompt = message.content.replace(f'<@{client.user.id}>', '').replace(f'<@!{client.user.id}>', '').strip()
+        started = time.monotonic()
+        try:
+            async with message.channel.typing():
+                answer = await ask_gemini(prompt, guild=message.guild)
+        except Exception as e:
+            # 何があっても無返信にはしない（ユーザーに状況を伝える）
+            print(f"ask_gemini failed: {type(e).__name__}: {e}")
+            answer = "⚠️ 一時的なエラーで回答できませんでした。少し時間をおいて、もう一度メンションしてください。"
+        if not answer:
+            answer = "⚠️ 回答を生成できませんでした。もう一度メンションしてください。"
+        # Discordの1メッセージ上限2000文字を超えると送信自体が失敗して無返信になるため、安全に切る
+        if len(answer) > 1950:
+            answer = answer[:1950] + "\n…（長いため省略）"
+        try:
             await message.reply(answer, silent=True)
+            print(f"AI reply sent: dm={is_dm} user={message.author.id} in {time.monotonic() - started:.1f}s")
+        except Exception as e:
+            print(f"AI reply failed: {type(e).__name__}: {e}")
 
     # スレッドやダイレクトメッセージなど、通常のテキストチャンネル以外はスキップ
     if not isinstance(message.channel, discord.TextChannel):
