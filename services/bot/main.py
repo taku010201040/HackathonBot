@@ -835,11 +835,12 @@ class MyClient(discord.Client):
         self._ai_news_attempts = 0
 
     def get_setting(self, key):
-        """settingsをメモリキャッシュ経由で読む（30分TTL、DB直クエリを1分ループから無くす）。
+        """settingsをメモリキャッシュ経由で読む（3時間TTL、DB直クエリを1分ループから無くす）。
         Neon無料枠は常時接続だと月末にクォータ超過で全クエリが失敗するため、
-        キャッシュTTLを長めにしてDBを眠らせ、compute時間を節約する。"""
+        キャッシュTTLを長めにしてDBを眠らせ、compute時間を節約する。
+        設定変更コマンドは invalidate_settings_cache() で即時反映する。"""
         now = time.time()
-        if (not self._settings_cache_ok) or (now - self._settings_cache_at > 1800):
+        if (not self._settings_cache_ok) or (now - self._settings_cache_at > 10800):
             try:
                 conn = db_connect()
                 c = conn.cursor()
@@ -958,8 +959,8 @@ class MyClient(discord.Client):
     async def schedule_loop(self):
         jst = datetime.timezone(datetime.timedelta(hours=9))
         now_str = datetime.datetime.now(jst).strftime("%Y-%m-%d %H:%M")
-        # 予約一覧はメモリキャッシュで管理（Neon接続を毎分打たない）。更新は発報時と30分毎・登録変更時のみ。
-        if self._schedules_dirty or time.time() - self._schedules_cache_at > 1800:
+        # 予約一覧はメモリキャッシュで管理（Neon接続を毎分打たない）。更新は発報時と3時間毎・登録変更時のみ。
+        if self._schedules_dirty or time.time() - self._schedules_cache_at > 10800:
             self.refresh_schedules()
         if self._schedules_dirty:
             return
