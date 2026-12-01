@@ -70,12 +70,28 @@ def db_connect():
 def init_db():
     conn = db_connect()
     c = conn.cursor()
-    c.execute('CREATE TABLE IF NOT EXISTS users (user_id INTEGER PRIMARY KEY, xp INTEGER DEFAULT 0, level INTEGER DEFAULT 1)')
+    c.execute('CREATE TABLE IF NOT EXISTS users (user_id BIGINT PRIMARY KEY, xp INTEGER DEFAULT 0, level INTEGER DEFAULT 1)')
     c.execute('CREATE TABLE IF NOT EXISTS knowledge (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT)')
-    c.execute('CREATE TABLE IF NOT EXISTS schedules (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER, send_at TEXT, message TEXT)')
+    c.execute('CREATE TABLE IF NOT EXISTS schedules (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id BIGINT, send_at TEXT, message TEXT)')
     c.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
     c.execute('CREATE TABLE IF NOT EXISTS event_reminders (event_id TEXT PRIMARY KEY, reminded_at TEXT)')
     c.execute('CREATE TABLE IF NOT EXISTS sticky_messages (channel_id TEXT PRIMARY KEY, message_id TEXT)')
+    if USE_POSTGRES:
+        # 旧INTEGER(int4)スキーマは19桁のDiscord IDを格納できず、XP付与や予約登録が
+        # NumericValueOutOfRangeで失敗していた。既存DBもBIGINTへ移行する。
+        for table, column in (("users", "user_id"), ("schedules", "channel_id")):
+            try:
+                c.execute(
+                    "SELECT data_type FROM information_schema.columns WHERE table_name = ? AND column_name = ?",
+                    (table, column),
+                )
+                row = c.fetchone()
+                if row and row[0] == "integer":
+                    c.execute(f"ALTER TABLE {table} ALTER COLUMN {column} TYPE BIGINT")
+                    conn.commit()
+                    print(f"Migrated {table}.{column} to BIGINT", flush=True)
+            except Exception as e:
+                print(f"Schema migration skipped for {table}.{column}: {e}", flush=True)
     conn.commit()
     conn.close()
 init_db()
@@ -312,8 +328,10 @@ def _gen_model_candidates():
         _GEN_EXHAUSTED["models"] = set()
     base = GEMINI_MODEL or 'gemini-flash-latest'
     ordered = []
-    for m in [base, 'gemini-flash-lite-latest', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-2.5-flash-lite']:
-        if m and m not in _GEN_EXHAUSTED["models"]:
+    # 2026/12時点で gemini-flash-latest / gemini-3.5-flash は504が頻発するため、
+    # 安定して1秒前後で応答するliteを第一候補にし、baseを品質フォールバックにする。
+    for m in ['gemini-flash-lite-latest', base, 'gemini-3.5-flash']:
+        if m and m not in _GEN_EXHAUSTED["models"] and m not in ordered:
             ordered.append(m)
     if not ordered:
         _GEN_EXHAUSTED["models"] = set()
@@ -321,7 +339,7 @@ def _gen_model_candidates():
     return ordered
 
 def generate_with_fallback(prompt, system_instruction=None):
-    """別モデルへの切替を試みる。日次上限429は候補を消費して次へ。"""
+    """別モデルへの切替を試みる。日次上限429だけでなく504等の一時障害でも次へ。"""
     last_err = None
     for name in _gen_model_candidates():
         try:
@@ -337,8 +355,10 @@ def generate_with_fallback(prompt, system_instruction=None):
             es = str(e)
             if "429" in es and "GenerateRequestsPerDay" in es:
                 _GEN_EXHAUSTED["models"].add(name)
-                continue
-            raise
+            # 旧: 429以外は即raise → 先頭モデルの504で正常なliteを使わず失敗していた。
+            # 504/タイムアウト/404等でも次のモデルを試す。
+            print(f"Gemini model {name} failed: {type(e).__name__}: {es[:120]}", flush=True)
+            continue
     raise last_err if last_err else RuntimeError("No available Gemini model")
 
 # --- 毎朝のAIニュース: Google News RSS連携 ---
@@ -2527,6 +2547,20 @@ class _HealthHandler(SimpleHTTPRequestHandler):
                 return
             if self.path.startswith("/debug/whoami"):
                 body = f"bot_id={getattr(client.user, 'id', '?')} name={getattr(client.user, 'name', '?')}".encode("utf-8", "replace")
+                self._reply(200, body)
+                return
+            if self.path.startswith("/debug/news_status"):
+                jst = datetime.timezone(datetime.timedelta(hours=9))
+                now_jst = datetime.datetime.now(jst)
+                body = (
+                    f"now_jst={now_jst.strftime('%Y-%m-%d %H:%M:%S')}\n"
+                    f"posted_today={getattr(client, '_ai_news_posted_date', '')}\n"
+                    f"running={getattr(client, '_ai_news_running', '')}\n"
+                    f"attempts_date={getattr(client, '_ai_news_attempts_date', '')}\n"
+                    f"attempts={getattr(client, '_ai_news_attempts', '')}\n"
+                    f"last_attempt_epoch={getattr(client, '_ai_news_last_attempt', 0):.0f}\n"
+                    f"enabled={os.getenv('AI_NEWS_ENABLED', '1')}\n"
+                ).encode("utf-8", "replace")
                 self._reply(200, body)
                 return
             self._reply(404, b"not found")
